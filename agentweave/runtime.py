@@ -381,17 +381,18 @@ class AgentWeaveRuntime:
         self.max_model_turns = max(1, int(max_model_turns))
         self.max_recovery_attempts = max(0, int(max_recovery_attempts))
         self._started = False
+        self._active_components: tuple[Any, ...] = ()
 
     async def start(self) -> None:
         if self._started:
             return
-        seen: set[int] = set()
+        components: dict[int, Any] = {}
         started: list[Any] = []
         try:
             for component in (self.model, self.catalog, self.executor, self.search_provider):
-                if component is None or id(component) in seen:
+                if component is None or id(component) in components:
                     continue
-                seen.add(id(component))
+                components[id(component)] = component
                 hook = getattr(component, "start", None)
                 if hook is None:
                     continue
@@ -400,41 +401,52 @@ class AgentWeaveRuntime:
                     await result
                 started.append(component)
         except BaseException:
-            for component in reversed(started):
+            # Roll back completed starts without masking the startup failure.
+            await self._stop_components(started)
+            raise
+        # Normal shutdown also owns components that provide only a stop hook.
+        self._active_components = tuple(components.values())
+        self._started = True
+
+    @staticmethod
+    async def _stop_components(components: Sequence[Any]) -> list[BaseException]:
+        failures: list[BaseException] = []
+        for component in reversed(components):
+            try:
                 hook = getattr(component, "stop", None)
-                if hook is None:
-                    continue
-                try:
+                if hook is not None:
                     result = hook()
                     if inspect.isawaitable(result):
                         await result
-                except BaseException:
-                    # Preserve the original startup failure while making cleanup best-effort.
-                    pass
-            raise
-        self._started = True
+            except BaseException as error:
+                failures.append(error)
+        return failures
 
     async def stop(self) -> None:
         if not self._started:
             return
-        seen: set[int] = set()
-        for component in reversed((self.model, self.catalog, self.executor, self.search_provider)):
-            if component is None or id(component) in seen:
-                continue
-            seen.add(id(component))
-            hook = getattr(component, "stop", None)
-            if hook is not None:
-                result = hook()
-                if inspect.isawaitable(result):
-                    await result
+        # Detach this lifecycle before a hook can re-enter stop().
         self._started = False
+        components, self._active_components = self._active_components, ()
+        failures = await self._stop_components(components)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup("Runtime shutdown failed", failures)
 
     async def __aenter__(self) -> "AgentWeaveRuntime":
         await self.start()
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> bool:
-        await self.stop()
+        try:
+            await self.stop()
+        except BaseException as cleanup_error:
+            if exc is None:
+                raise
+            raise BaseExceptionGroup(
+                "Runtime context and shutdown failed", [exc, cleanup_error]
+            ) from None
         return False
 
     @staticmethod

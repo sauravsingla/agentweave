@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -302,10 +303,11 @@ async def test_application_owns_plugin_and_runtime_lifecycle():
 
 
 class StartStopProbe:
-    def __init__(self, name, events, *, fail=False):
+    def __init__(self, name, events, *, fail=False, stop_error=None):
         self.name = name
         self.events = events
         self.fail = fail
+        self.stop_error = stop_error
 
     async def start(self):
         self.events.append(f"start:{self.name}")
@@ -314,13 +316,100 @@ class StartStopProbe:
 
     async def stop(self):
         self.events.append(f"stop:{self.name}")
+        if self.stop_error is not None:
+            raise self.stop_error
 
 
 @pytest.mark.asyncio
-async def test_runtime_start_rolls_back_partial_startup():
+@pytest.mark.parametrize("error", [OSError("catalog"), asyncio.CancelledError()])
+async def test_runtime_stops_each_component_once_in_reverse_start_order(error):
     events = []
+    shared = StartStopProbe("shared", events)
+    catalog = StartStopProbe("catalog", events, stop_error=error)
+    runtime = AgentWeaveRuntime(
+        model=shared,
+        catalog=catalog,
+        executor=StartStopProbe("executor", events),
+        search_provider=shared,
+        router=FirstRouter(),
+    )
+    await runtime.start()
+    await runtime.start()
+    with pytest.raises(type(error)) as caught:
+        await runtime.stop()
+    assert caught.value is error
+    await runtime.stop()
+    cycle = [
+        "start:shared", "start:catalog", "start:executor",
+        "stop:executor", "stop:catalog", "stop:shared",
+    ]
+    assert events == cycle
+
+    catalog.stop_error = None
+    with pytest.raises(ValueError, match="body"):
+        async with runtime:
+            raise ValueError("body")
+    assert events == cycle * 2
+
+
+@pytest.mark.asyncio
+async def test_runtime_groups_sync_and_async_stop_errors_in_shutdown_order():
+    events = []
+    search_error = ValueError("search")
+    executor_error = RuntimeError("executor")
+
+    class SyncSearch:
+        def start(self):
+            events.append("start:search")
+
+        def stop(self):
+            events.append("stop:search")
+            raise search_error
+
     runtime = AgentWeaveRuntime(
         model=StartStopProbe("model", events),
+        catalog=StaticToolCatalog([]),
+        executor=StartStopProbe("executor", events, stop_error=executor_error),
+        search_provider=SyncSearch(),
+        router=FirstRouter(),
+    )
+    with pytest.raises(ExceptionGroup) as caught:
+        async with runtime:
+            pass
+    assert caught.value.exceptions == (search_error, executor_error)
+    assert events == [
+        "start:model", "start:executor", "start:search",
+        "stop:search", "stop:executor", "stop:model",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_runtime_context_preserves_body_and_cleanup_errors():
+    body_error = ValueError("body")
+    cleanup_error = OSError("cleanup")
+
+    class StopOnly:
+        def stop(self):
+            raise cleanup_error
+
+    runtime = AgentWeaveRuntime(
+        model=StopOnly(),
+        catalog=StaticToolCatalog([]),
+        executor=CountingExecutor(),
+        router=FirstRouter(),
+    )
+    with pytest.raises(ExceptionGroup) as caught:
+        async with runtime:
+            raise body_error
+    assert caught.value.exceptions == (body_error, cleanup_error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_error", [None, OSError("rollback")])
+async def test_runtime_start_rolls_back_partial_startup(stop_error):
+    events = []
+    runtime = AgentWeaveRuntime(
+        model=StartStopProbe("model", events, stop_error=stop_error),
         catalog=StartStopProbe("catalog", events, fail=True),
         executor=StartStopProbe("executor", events),
         router=FirstRouter(),
