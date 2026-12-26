@@ -4,6 +4,9 @@ All notable changes to AgentWeave are documented here. The project follows Seman
 
 ## [Unreleased]
 
+### Fixed
+- `AgentWeaveRuntime` now tries every stop hook and reports cleanup failures alongside any exception from the `async with` block.
+
 ### Planned
 - Additional independently hosted A2A endpoints and physical edge-hardware evidence as environments become available.
 - Additional external provider/model reproductions using the credentialed Issue #38 live protocol.

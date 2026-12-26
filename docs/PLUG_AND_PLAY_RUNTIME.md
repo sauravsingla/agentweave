@@ -124,6 +124,20 @@ Run it with:
 agentweave --config agentweave.yaml run 'Find the latest invoice'
 ```
 
+## Runtime lifecycle
+
+`async with runtime:` calls `start()` on entry and `stop()` on exit. The runtime
+visits the model, catalog, executor and optional search provider in that order,
+counting a shared component only once. Shutdown calls their synchronous or
+asynchronous stop hooks in reverse order. It attempts every hook, even if one
+fails. Repeated `stop()` calls are safe until the next start.
+
+A single shutdown failure is re-raised unchanged. Multiple failures form an
+`ExceptionGroup` in shutdown order. If the context body also failed, the outer
+group contains the body exception first and the shutdown error or group second.
+Groups containing cancellation or other direct `BaseException` subclasses use
+`BaseExceptionGroup`.
+
 ## Plugin components
 
 Plugins declare a compatible `api_version`, configure a `ComponentRegistry`, and may implement async start/stop lifecycle hooks. Plugins can register model, catalog, executor, router, policy, integration and telemetry components without importing runtime internals.
