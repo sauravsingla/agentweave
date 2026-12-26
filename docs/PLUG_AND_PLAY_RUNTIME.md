@@ -116,6 +116,8 @@ routing:
 limits:
   max_model_turns: 4
   max_recovery_attempts: 2
+  parallel_tool_calls: false
+  max_parallel_tool_calls: 4
 ```
 
 Run it with:
@@ -123,6 +125,21 @@ Run it with:
 ```bash
 agentweave --config agentweave.yaml run 'Find the latest invoice'
 ```
+
+## Running independent tools in parallel
+
+Tools run sequentially by default. When calls in a turn are independent, set
+`parallel_tool_calls=True` and, for example, `max_parallel_tool_calls=2` on
+`AgentWeaveRuntime` or the builder's `.options(...)`. The same settings are
+available under `limits` in the configuration file. The limit is a positive
+integer and applies per turn. Leave parallel execution disabled when tools
+depend on earlier side effects or share an executor that requires serial access.
+
+The runtime validates and authorizes each call before execution. Calls with
+the same replay key run in order and reuse a successful result. A failed
+execution produces its own tool result and other calls can finish. Both
+`RuntimeResult.tool_results` and the replies sent back to the model follow
+the original call order. Cancelling the run cancels active async calls.
 
 ## Plugin components
 

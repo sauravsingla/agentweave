@@ -4,6 +4,9 @@ All notable changes to AgentWeave are documented here. The project follows Seman
 
 ## [Unreleased]
 
+### Added
+- Opt-in bounded parallel execution for independent tool calls in a single model turn. Sequential execution remains the default.
+
 ### Planned
 - Additional independently hosted A2A endpoints and physical edge-hardware evidence as environments become available.
 - Additional external provider/model reproductions using the credentialed Issue #38 live protocol.
