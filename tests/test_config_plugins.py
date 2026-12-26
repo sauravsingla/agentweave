@@ -66,9 +66,12 @@ def test_runtime_factory_can_use_plugin_registered_components():
             "model": {"kind": "fake-model", "model": "fake"},
             "catalog": {"kind": "fake-tools", "target": "local"},
             "routing": {"kind": "deterministic"},
+            "limits": {"parallel_tool_calls": True, "max_parallel_tool_calls": 2},
         }
     )
-    runtime = RuntimeFactory(registry=registry).build(cfg)
+    runtime = RuntimeFactory(registry=registry).build(RuntimeConfig.from_dict(cfg.to_dict()))
+    assert runtime.parallel_tool_calls is True
+    assert runtime.max_parallel_tool_calls == 2
     assert isinstance(runtime.model, FakeModel)
     assert isinstance(runtime.catalog, FakeCatalog)
     assert isinstance(runtime.executor, FakeExecutor)

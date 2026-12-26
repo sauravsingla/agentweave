@@ -364,6 +364,8 @@ class AgentWeaveRuntime:
         search_limit: int = 16,
         max_model_turns: int = 4,
         max_recovery_attempts: int = 2,
+        parallel_tool_calls: bool = False,
+        max_parallel_tool_calls: int = 4,
     ) -> None:
         if router is None:
             from agentweave_byom.tool_routing import AdaptiveRouter, DeterministicRouterV1
@@ -380,6 +382,12 @@ class AgentWeaveRuntime:
         self.search_limit = max(1, int(search_limit))
         self.max_model_turns = max(1, int(max_model_turns))
         self.max_recovery_attempts = max(0, int(max_recovery_attempts))
+        if not isinstance(parallel_tool_calls, bool):
+            raise ValueError("parallel_tool_calls must be a boolean")
+        if type(max_parallel_tool_calls) is not int or max_parallel_tool_calls < 1:
+            raise ValueError("max_parallel_tool_calls must be a positive integer")
+        self.parallel_tool_calls = parallel_tool_calls
+        self.max_parallel_tool_calls = max_parallel_tool_calls
         self._started = False
 
     async def start(self) -> None:

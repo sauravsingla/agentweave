@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import time
+from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Any, Mapping, Sequence
 
 from .runtime import AgentWeaveRuntime as BaseAgentWeaveRuntime
@@ -16,6 +19,28 @@ from .runtime_types import (
     ToolResult,
     ToolSpec,
 )
+
+
+_Execution = Callable[[], Awaitable[None]]
+
+
+async def _execute_groups(groups: Mapping[str | int, list[_Execution]], limit: int) -> None:
+    """Use a bounded number of workers and keep each replay group in call order."""
+    remaining = iter(groups.values())
+
+    async def worker() -> None:
+        task = asyncio.current_task()
+        for calls in remaining:
+            for execute in calls:
+                # An executor can catch cancellation while closing its resources.
+                if task is not None and task.cancelling():
+                    raise asyncio.CancelledError
+                await execute()
+
+    async with asyncio.TaskGroup() as workers:
+        tasks = [workers.create_task(worker()) for _ in range(min(limit, len(groups)))]
+    for task in tasks:
+        task.result()  # TaskGroup treats a cancelled worker as a normal exit.
 
 
 class AgentWeaveRuntime(BaseAgentWeaveRuntime):
@@ -205,6 +230,80 @@ class AgentWeaveRuntime(BaseAgentWeaveRuntime):
         failed_keys: set[str] = set()
         run_provenance: dict[str, Any] = {"turns": [], "replays": []}
 
+        def record(index: int, result: ToolResult) -> None:
+            # Snapshot the reply before another call can mutate shared tool output.
+            results[index] = result, self._tool_message(result)
+
+        async def execute(
+            index: int,
+            call: ToolCall,
+            tool: ToolSpec,
+            replay_key: str | None,
+            replay_mode: str,
+        ) -> None:
+            cached = execution_ledger.get(replay_key) if replay_key is not None else None
+            if cached is not None:
+                result = self._replayed_result(
+                    cached=cached,
+                    call=call,
+                    tool=tool,
+                    mode=replay_mode,
+                )
+                telemetry.record(
+                    "replay",
+                    0.0,
+                    outcome="reused",
+                    metadata={
+                        "tool_key": tool.key,
+                        "tool": tool.name,
+                        "mode": replay_mode,
+                        "source_tool_call_id": cached.tool_call_id,
+                    },
+                )
+                run_provenance["replays"].append(
+                    {
+                        "turn": turn + 1,
+                        "tool_key": tool.key,
+                        "tool": tool.name,
+                        "model_name": tool.exposed_name,
+                        "mode": replay_mode,
+                        "source_tool_call_id": cached.tool_call_id,
+                        "replayed_tool_call_id": call.id,
+                    }
+                )
+            else:
+                started = time.perf_counter()
+                try:
+                    executor_result = await self.executor.execute(call, ctx)
+                except (Exception, asyncio.CancelledError) as exc:
+                    # A cancelled dependency fails just this call. Propagate cancellation
+                    # of the runtime itself, and preserve sequential executor exceptions.
+                    task = asyncio.current_task()
+                    if not self.parallel_tool_calls or (task is not None and task.cancelling()):
+                        raise
+                    executor_result = ToolResult(
+                        tool_call_id=call.id,
+                        name=tool.name,
+                        success=False,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                result = self._authoritative_result(
+                    result=executor_result,
+                    call=call,
+                    tool=tool,
+                )
+                telemetry.record(
+                    "execution",
+                    (time.perf_counter() - started) * 1000.0,
+                    outcome="ok" if result.success else "error",
+                    metadata={"tool_key": tool.key, "tool": tool.name},
+                )
+                if result.success and replay_key is not None:
+                    execution_ledger[replay_key] = result
+            if not result.success:
+                failed_keys.add(tool.key)
+            record(index, result)
+
         for turn in range(self.max_model_turns):
             candidates = [tool for tool in active_source if tool.key not in failed_keys]
 
@@ -262,9 +361,10 @@ class AgentWeaveRuntime(BaseAgentWeaveRuntime):
                 )
 
             conversation.append(self._assistant_tool_message(response))
-            turn_failed = False
+            results: dict[int, tuple[ToolResult, dict[str, Any]]] = {}
+            pending: dict[str | int, list[_Execution]] = {}
 
-            for raw_call in response.tool_calls:
+            for index, raw_call in enumerate(response.tool_calls):
                 call, tool = self._resolve_call(raw_call, preview.selected)
                 if tool is None:
                     result = ToolResult(
@@ -280,9 +380,7 @@ class AgentWeaveRuntime(BaseAgentWeaveRuntime):
                         outcome="denied",
                         metadata={"model_name": raw_call.name, "reason": "tool-not-model-visible"},
                     )
-                    tool_results.append(result)
-                    conversation.append(self._tool_message(result))
-                    turn_failed = True
+                    record(index, result)
                     continue
 
                 started = time.perf_counter()
@@ -302,9 +400,7 @@ class AgentWeaveRuntime(BaseAgentWeaveRuntime):
                         success=False,
                         error=f"invalid-tool-arguments:{validation_error}",
                     )
-                    tool_results.append(result)
-                    conversation.append(self._tool_message(result))
-                    turn_failed = True
+                    record(index, result)
                     continue
 
                 started = time.perf_counter()
@@ -329,59 +425,28 @@ class AgentWeaveRuntime(BaseAgentWeaveRuntime):
                         error=f"authorization-denied:{decision.reason_code}",
                     )
                     failed_keys.add(tool.key)
-                else:
-                    replay_key, replay_mode = self._replay_key(call, tool)
-                    cached = execution_ledger.get(replay_key) if replay_key is not None else None
-                    if cached is not None:
-                        result = self._replayed_result(
-                            cached=cached,
-                            call=call,
-                            tool=tool,
-                            mode=replay_mode,
-                        )
-                        telemetry.record(
-                            "replay",
-                            0.0,
-                            outcome="reused",
-                            metadata={
-                                "tool_key": tool.key,
-                                "tool": tool.name,
-                                "mode": replay_mode,
-                                "source_tool_call_id": cached.tool_call_id,
-                            },
-                        )
-                        run_provenance["replays"].append(
-                            {
-                                "turn": turn + 1,
-                                "tool_key": tool.key,
-                                "tool": tool.name,
-                                "model_name": tool.exposed_name,
-                                "mode": replay_mode,
-                                "source_tool_call_id": cached.tool_call_id,
-                                "replayed_tool_call_id": call.id,
-                            }
-                        )
-                    else:
-                        started = time.perf_counter()
-                        executor_result = await self.executor.execute(call, ctx)
-                        result = self._authoritative_result(
-                            result=executor_result,
-                            call=call,
-                            tool=tool,
-                        )
-                        telemetry.record(
-                            "execution",
-                            (time.perf_counter() - started) * 1000.0,
-                            outcome="ok" if result.success else "error",
-                            metadata={"tool_key": tool.key, "tool": tool.name},
-                        )
-                        if result.success and replay_key is not None:
-                            execution_ledger[replay_key] = result
-                    if not result.success:
-                        failed_keys.add(tool.key)
+                    record(index, result)
+                    continue
 
+                replay_key, mode = self._replay_key(call, tool)
+                if self.parallel_tool_calls:
+                    # Calls sharing a replay key must see earlier successful results.
+                    # A failed call leaves the next one eligible to execute.
+                    group = replay_key if replay_key is not None else index
+                    pending.setdefault(group, []).append(
+                        partial(execute, index, call, tool, replay_key, mode)
+                    )
+                else:
+                    await execute(index, call, tool, replay_key, mode)
+
+            if pending:
+                await _execute_groups(pending, self.max_parallel_tool_calls)
+
+            turn_failed = False
+            for index in range(len(response.tool_calls)):
+                result, reply = results[index]
                 tool_results.append(result)
-                conversation.append(self._tool_message(result))
+                conversation.append(reply)
                 if not result.success:
                     turn_failed = True
 

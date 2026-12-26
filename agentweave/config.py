@@ -44,6 +44,8 @@ class RoutingConfig:
 class RuntimeLimits:
     max_model_turns: int = 4
     max_recovery_attempts: int = 2
+    parallel_tool_calls: bool = False
+    max_parallel_tool_calls: int = 4
 
 
 @dataclass(frozen=True)
@@ -115,6 +117,8 @@ class RuntimeConfig:
             },
             "limits": {
                 "max_model_turns": self.limits.max_model_turns,
+                "parallel_tool_calls": self.limits.parallel_tool_calls,
+                "max_parallel_tool_calls": self.limits.max_parallel_tool_calls,
                 "max_recovery_attempts": self.limits.max_recovery_attempts,
             },
         }
@@ -295,6 +299,8 @@ class RuntimeFactory:
             max_tools=config.routing.max_tools,
             search_limit=config.routing.search_limit,
             max_model_turns=config.limits.max_model_turns,
+            parallel_tool_calls=config.limits.parallel_tool_calls,
+            max_parallel_tool_calls=config.limits.max_parallel_tool_calls,
             max_recovery_attempts=config.limits.max_recovery_attempts,
         )
 
